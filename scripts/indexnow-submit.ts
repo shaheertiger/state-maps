@@ -14,6 +14,12 @@
  *   tsx scripts/indexnow-submit.ts            post (production only)
  *   tsx scripts/indexnow-submit.ts --dry-run  print what would be posted
  *   tsx scripts/indexnow-submit.ts --snapshot write data/indexnow-last.json, post nothing
+ *   tsx scripts/indexnow-submit.ts --urls-file f   post the paths/URLs listed in f (one-off, e.g. removed URLs)
+ *
+ * Removed URLs (Dec 3, 2026): Bing Webmaster asked to "Notify IndexNow of dead links". A URL that
+ * dropped out of the sitemap since the snapshot, and every new redirect source in vercel.json, now
+ * 308s or 404s and is never in the sitemap again, so it is posted too, or Bing keeps recrawling it.
+ * The one-time list of every older removed URL is docs/indexnow-removed-2026-12-03.txt.
  *
  * Never fails the build: an IndexNow error is logged and the script exits 0.
  */
@@ -29,7 +35,7 @@ const args = new Set(process.argv.slice(2));
 const dryRun = args.has("--dry-run");
 const snapshotOnly = args.has("--snapshot");
 
-type Snapshot = { submitted: string; urls: Record<string, string> };
+type Snapshot = { submitted: string; urls: Record<string, string>; redirects?: string[] };
 
 function key(): string {
   const files = fs.readdirSync(path.join(root, "public")).filter((f) => /^[a-f0-9]{32}\.txt$/.test(f));
@@ -51,6 +57,31 @@ function sitemapUrls(): Record<string, string> {
   return urls;
 }
 
+/** Concrete redirect sources in vercel.json (patterns with : * ( are skipped), as absolute URLs. */
+function redirectSources(): string[] {
+  const cfg = JSON.parse(fs.readFileSync(path.join(root, "vercel.json"), "utf8"));
+  return ((cfg.redirects ?? []) as { source: string }[])
+    .map((r) => r.source)
+    .filter((s) => s.startsWith("/") && !/[:*(]/.test(s))
+    .map((s) => SITE.url + s);
+}
+
+async function post(urls: string[]) {
+  const k = key();
+  const host = new URL(SITE.url).host;
+  for (let i = 0; i < urls.length; i += 10000) {
+    const urlList = urls.slice(i, i + 10000);
+    const res = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ host, key: k, keyLocation: `${SITE.url}/${k}.txt`, urlList }),
+    });
+    // 200 OK, 202 Accepted (key check pending) are success; 403 bad key, 422 URL/host mismatch, 429 too many.
+    console.log(`indexnow: POST ${urlList.length} URLs -> ${res.status} ${res.statusText}`);
+    if (res.status !== 200 && res.status !== 202) console.warn(`indexnow: ${(await res.text()).slice(0, 300)}`);
+  }
+}
+
 async function main() {
   const production = process.env.VERCEL_ENV === "production";
   if (!production && !dryRun && !snapshotOnly) {
@@ -61,10 +92,24 @@ async function main() {
     console.log("indexnow: skipped (SITE.url is the placeholder)");
     return;
   }
+  const fileIdx = process.argv.indexOf("--urls-file");
+  if (fileIdx > -1) {
+    // One-off list of paths or URLs, one per line.
+    const list = [...new Set(fs.readFileSync(process.argv[fileIdx + 1], "utf8").split("\n")
+      .map((l) => l.trim().replace(/^https?:\/\/(www\.)?statemaps\.net/, ""))
+      .filter((p) => p.startsWith("/"))
+      .map((p) => SITE.url + p))];
+    console.log(`indexnow: ${list.length} URLs from ${process.argv[fileIdx + 1]}`);
+    if (dryRun) list.forEach((u) => console.log(`  ${u}`));
+    else await post(list);
+    return;
+  }
   const current = sitemapUrls();
+  const redirects = redirectSources();
   const today = new Date().toISOString().slice(0, 10);
+  const snapshot = (): Snapshot => ({ submitted: today, urls: current, redirects });
   if (snapshotOnly) {
-    fs.writeFileSync(snapshotFile, JSON.stringify({ submitted: today, urls: current } satisfies Snapshot, null, 2) + "\n");
+    fs.writeFileSync(snapshotFile, JSON.stringify(snapshot(), null, 2) + "\n");
     console.log(`indexnow: wrote snapshot of ${Object.keys(current).length} URLs to data/indexnow-last.json`);
     return;
   }
@@ -72,27 +117,25 @@ async function main() {
   const changed = Object.entries(current)
     .filter(([u, lm]) => !last || last.urls[u] !== lm)
     .map(([u]) => u);
-  console.log(`indexnow: ${changed.length} of ${Object.keys(current).length} URLs ${last ? `new or changed since ${last.submitted}` : "(first submission: all)"}`);
-  if (changed.length === 0) return;
+  // Removed since the snapshot: pages that left the sitemap, and redirect sources added to vercel.json.
+  // A snapshot without `redirects` predates this check, so only sources not in the old sitemap count.
+  const removed = new Set<string>();
+  if (last) {
+    for (const u of Object.keys(last.urls)) if (!(u in current)) removed.add(u);
+    const before = new Set(last.redirects ?? []);
+    for (const u of redirects) if (!before.has(u) && (last.redirects || u in last.urls)) removed.add(u);
+  }
+  const gone = [...removed].filter((u) => !(u in current));
+  console.log(`indexnow: ${changed.length} of ${Object.keys(current).length} URLs ${last ? `new or changed since ${last.submitted}` : "(first submission: all)"} + ${gone.length} removed`);
+  const urls = [...changed, ...gone];
+  if (urls.length === 0) return;
   if (dryRun) {
-    for (const u of changed) console.log(`  ${u}`);
+    for (const u of urls) console.log(`  ${u}`);
     return;
   }
-  const k = key();
-  const host = new URL(SITE.url).host;
-  for (let i = 0; i < changed.length; i += 10000) {
-    const urlList = changed.slice(i, i + 10000);
-    const res = await fetch(ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ host, key: k, keyLocation: `${SITE.url}/${k}.txt`, urlList }),
-    });
-    // 200 OK, 202 Accepted (key check pending) are success; 403 bad key, 422 URL/host mismatch, 429 too many.
-    console.log(`indexnow: POST ${urlList.length} URLs -> ${res.status} ${res.statusText}`);
-    if (res.status !== 200 && res.status !== 202) console.warn(`indexnow: ${(await res.text()).slice(0, 300)}`);
-  }
+  await post(urls);
   // Saved for local runs; on Vercel this file isn't kept (see the note at the top).
-  fs.writeFileSync(snapshotFile, JSON.stringify({ submitted: today, urls: current } satisfies Snapshot, null, 2) + "\n");
+  fs.writeFileSync(snapshotFile, JSON.stringify(snapshot(), null, 2) + "\n");
 }
 
 main().catch((e) => {
